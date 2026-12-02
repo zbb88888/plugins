@@ -82,6 +82,17 @@ func setupContainerVeth(netns ns.NetNS, ifName string, mtu int, pr *current.Resu
 
 		pr.Interfaces = []*current.Interface{hostInterface, containerInterface}
 
+		if len(pr.IPs) == 0 {
+			link, err := netlinksafe.LinkByName(ifName)
+			if err == nil {
+				err = netlink.LinkSetUp(link)
+			}
+			if err != nil {
+				return errors.Join(err, ip.DelLinkByName(ifName))
+			}
+			return nil
+		}
+
 		contVeth, err := net.InterfaceByName(ifName)
 		if err != nil {
 			return fmt.Errorf("failed to look up %q: %v", ifName, err)
@@ -187,31 +198,35 @@ func cmdAdd(args *skel.CmdArgs) error {
 		return fmt.Errorf("failed to load netconf: %v", err)
 	}
 
-	// run the IPAM plugin and get back the config to apply
-	r, err := ipam.ExecAdd(conf.IPAM.Type, args.StdinData)
-	if err != nil {
-		return err
-	}
-
-	// Invoke ipam del if err to avoid ip leak
-	defer func() {
+	var err error
+	result := &current.Result{CNIVersion: current.ImplementedSpecVersion}
+	if conf.IPAM.Type != "" {
+		var r types.Result
+		r, err = ipam.ExecAdd(conf.IPAM.Type, args.StdinData)
 		if err != nil {
-			ipam.ExecDel(conf.IPAM.Type, args.StdinData)
+			return err
 		}
-	}()
 
-	// Convert whatever the IPAM result was into the current Result type
-	result, err := current.NewResultFromResult(r)
-	if err != nil {
-		return err
-	}
+		// Invoke ipam del if err to avoid ip leak
+		defer func() {
+			if err != nil {
+				ipam.ExecDel(conf.IPAM.Type, args.StdinData)
+			}
+		}()
 
-	if len(result.IPs) == 0 {
-		return errors.New("IPAM plugin returned missing IP config")
-	}
+		// Convert whatever the IPAM result was into the current Result type
+		result, err = current.NewResultFromResult(r)
+		if err != nil {
+			return err
+		}
 
-	if err := ip.EnableForward(result.IPs); err != nil {
-		return fmt.Errorf("Could not enable IP forwarding: %v", err)
+		if len(result.IPs) == 0 {
+			return errors.New("IPAM plugin returned missing IP config")
+		}
+
+		if err := ip.EnableForward(result.IPs); err != nil {
+			return fmt.Errorf("Could not enable IP forwarding: %v", err)
+		}
 	}
 
 	netns, err := ns.GetNS(args.Netns)
@@ -223,6 +238,14 @@ func cmdAdd(args *skel.CmdArgs) error {
 	hostInterface, _, err := setupContainerVeth(netns, args.IfName, conf.MTU, result)
 	if err != nil {
 		return err
+	}
+
+	if conf.IPAM.Type == "" {
+		result.DNS = conf.DNS
+		if err := types.PrintResult(result, conf.CNIVersion); err != nil {
+			return errors.Join(err, netns.Do(func(ns.NetNS) error { return ip.DelLinkByName(args.IfName) }))
+		}
+		return nil
 	}
 
 	if err = setupHostVeth(hostInterface.Name, result); err != nil {
@@ -262,8 +285,10 @@ func cmdDel(args *skel.CmdArgs) error {
 		return fmt.Errorf("failed to load netconf: %v", err)
 	}
 
-	if err := ipam.ExecDel(conf.IPAM.Type, args.StdinData); err != nil {
-		return err
+	if conf.IPAM.Type != "" {
+		if err := ipam.ExecDel(conf.IPAM.Type, args.StdinData); err != nil {
+			return err
+		}
 	}
 
 	if args.Netns == "" {
@@ -293,7 +318,7 @@ func cmdDel(args *skel.CmdArgs) error {
 		return err
 	}
 
-	if len(ipnets) != 0 && conf.IPMasq {
+	if conf.IPAM.Type != "" && conf.IPMasq && len(ipnets) != 0 {
 		if err := ip.TeardownIPMasqForNetworks(ipnets, conf.Name, args.IfName, args.ContainerID); err != nil {
 			return err
 		}
@@ -325,9 +350,10 @@ func cmdCheck(args *skel.CmdArgs) error {
 	defer netns.Close()
 
 	// run the IPAM plugin and get back the config to apply
-	err = ipam.ExecCheck(conf.IPAM.Type, args.StdinData)
-	if err != nil {
-		return err
+	if conf.IPAM.Type != "" {
+		if err := ipam.ExecCheck(conf.IPAM.Type, args.StdinData); err != nil {
+			return err
+		}
 	}
 	if conf.NetConf.RawPrevResult == nil {
 		return fmt.Errorf("ptp: Required prevResult missing")
@@ -365,6 +391,10 @@ func cmdCheck(args *skel.CmdArgs) error {
 		err := validateCniContainerInterface(contMap)
 		if err != nil {
 			return err
+		}
+
+		if conf.IPAM.Type == "" {
+			return nil
 		}
 
 		err = ip.ValidateExpectedInterfaceIPs(args.IfName, result.IPs)
@@ -419,8 +449,8 @@ func cmdStatus(args *skel.CmdArgs) error {
 		return fmt.Errorf("failed to load netconf: %w", err)
 	}
 
-	if err := ipam.ExecStatus(conf.IPAM.Type, args.StdinData); err != nil {
-		return err
+	if conf.IPAM.Type != "" {
+		return ipam.ExecStatus(conf.IPAM.Type, args.StdinData)
 	}
 
 	return nil

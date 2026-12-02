@@ -17,6 +17,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 
@@ -281,6 +282,7 @@ var _ = Describe("ptp Operations", func() {
 				Expect(mac).To(Equal(link.Attrs().HardwareAddr.String()))
 			}
 
+			Expect(link.Attrs().Flags & net.FlagUp).NotTo(BeZero())
 			for _, ipc := range ips {
 				fmt.Fprintln(GinkgoWriter, "ping", ipc.ip, "->", ipc.gw)
 				if err := testutils.Ping(ipc.ip, ipc.gw, 30); err != nil {
@@ -297,8 +299,10 @@ var _ = Describe("ptp Operations", func() {
 		err = json.Unmarshal([]byte(conf), &n)
 		Expect(err).NotTo(HaveOccurred())
 
-		n.IPAM, _, err = allocator.LoadIPAMConfig([]byte(conf), "")
-		Expect(err).NotTo(HaveOccurred())
+		if n.IPAM != nil {
+			n.IPAM, _, err = allocator.LoadIPAMConfig([]byte(conf), "")
+			Expect(err).NotTo(HaveOccurred())
+		}
 
 		newConf, err := buildOneConfig(n.Name, cniVersion, n, result)
 		Expect(err).NotTo(HaveOccurred())
@@ -344,6 +348,31 @@ var _ = Describe("ptp Operations", func() {
 		})
 		Expect(err).NotTo(HaveOccurred())
 	}
+
+	It("rolls back both veth ends when the result cannot represent an attachment without IPAM", func() {
+		args := &skel.CmdArgs{
+			ContainerID: "dummy",
+			Netns:       targetNS.Path(),
+			IfName:      "net1",
+			StdinData:   []byte(`{"cniVersion":"0.2.0","name":"mynet","type":"ptp"}`),
+		}
+		err := originalNS.Do(func(ns.NetNS) error { return cmdAdd(args) })
+		Expect(err).To(MatchError(ContainSubstring("cannot convert: no valid IP addresses")))
+
+		for _, networkNS := range []ns.NetNS{originalNS, targetNS} {
+			Expect(networkNS.Do(func(ns.NetNS) error {
+				defer GinkgoRecover()
+				links, err := net.Interfaces()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(links).To(ConsistOf(HaveField("Name", "lo")))
+				return nil
+			})).To(Succeed())
+		}
+	})
+
+	It("creates and removes a veth pair without IPAM", func() {
+		doTest(`{"cniVersion":"1.1.0","name":"mynet","type":"ptp"}`, "1.1.0", 0, types.DNS{}, targetNS)
+	})
 
 	for _, ver := range testutils.AllSpecVersions {
 		// Redefine ver inside for scope so real value is picked up by each dynamically defined It()
